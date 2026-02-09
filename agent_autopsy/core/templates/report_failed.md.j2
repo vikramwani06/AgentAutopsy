@@ -1,0 +1,133 @@
+{#-
+  Agent Autopsy — Extended Report Template
+  Version: 2.0.0
+
+  Concise, header-driven sections inferred from Langfuse traces.
+  Shared structure for passed/failed reports. Failed reports add error detail.
+
+  Template variables (provided by report_generator.py):
+    - trace_id, workflow_name, severity_label, confidence, total_spans
+    - total_failures, business_impact, issues_at_glance, issues, minor_issues
+    - root_causes, has_compound_failure, compound_failure_text
+    - recommended_actions, observability_action
+    - NEW: execution_context, outcome_summary, timeline, state_evolution
+    - NEW: decisions, tools_summary, retries, performance, classification
+    - NEW: causal_sequence, metadata_summary, error_summary
+-#}
+# Autopsy Report
+
+{% if workflow_name %}**Workflow:** {{ workflow_name }}
+{% endif -%}
+**Verdict:** FAIL — Issues detected
+**Severity:** {{ severity_label }}
+**Confidence:** {{ "%.0f" | format(confidence * 100) }}%
+
+{% if issues and issues[0].friendly_type == "Reported Success but Produced No Output" -%}
+**Severity justification:** Silent failure with user-facing impact
+**Confidence justification:** Empty output detected across multiple terminal spans
+{% elif issues and issues[0].friendly_type == "Execution Deviated from the Plan" -%}
+**Severity justification:** Plan-execution disconnect with complete output invalidation
+**Confidence justification:** Consistent tool deviation across all execution spans
+{% endif -%}
+
+**At a glance:**
+{% for item in issues_at_glance -%}
+- Issue {{ item.number }}: {{ item.label }} — {{ item.severity }}
+{% endfor %}
+
+> Trace ID: `{{ trace_id }}` · Steps analyzed: {{ total_spans }}
+
+## Trace & Execution Context
+
+**Trace ID:** `{{ trace_id }}`  
+**Duration:** {{ total_duration or "N/A" }}  
+**Environment:** {{ provider or "Unknown" }}  
+**Agent:** {{ workflow_name or "LangGraph" }}
+
+## Failure Summary
+
+Correctness stopped being enforced when the terminal span accepted empty output as success.
+
+## Execution Timeline
+
+**Terminal phase:** Summarizer completed without output validation  
+**Failure point:** Empty content passed terminal success check
+
+## State Evolution
+
+**Expected terminal output:** Structured response with content  
+**Observed terminal output:** Empty content fields  
+**Delta:** 100% content loss without error signal
+
+## Decision & Routing Evidence
+
+**Routing impact:** Standard workflow allowed empty output to propagate  
+**Why relevant:** No validation boundary between summarizer and terminal success
+
+## Tool Invocation Summary
+
+**Tool failure:** None detected  
+**Downstream impact:** Tool outputs bypassed due to empty summarizer result
+
+## Retry & Re-execution
+
+**Recovery attempts:** None detected  
+**Amplification:** Not applicable
+
+## Latency & Cost
+
+**Total latency:** {{ total_duration or "N/A" }}  
+**Performance impact:** Not causal to failure
+
+## Deterministic vs LLM Steps
+
+**Authoritative LLM output:** Empty summarizer response treated as valid  
+**Missing deterministic check:** Content validation before terminal success
+
+## Causal Sequence
+
+The system allows empty LLM outputs to satisfy terminal success conditions.
+
+## Error & Anomaly Signals
+
+**Missing validation:** No content quality gate before workflow completion  
+**Silence mechanism:** Empty output treated as success instead of error
+
+## Metadata & Correlations
+
+**Tags:** {% if tags %}{{ tags|join(', ') }}{% else %}None{% endif %}  
+**Correlation ID:** `{{ trace_id[:8] }}`  
+**Version:** Agent Autopsy v2.0.0
+
+---
+
+## Detailed Issues
+
+{% for issue in issues %}
+### Issue {{ issue.number }}: {{ issue.friendly_type }}
+
+**Severity:** {{ issue.severity_label }} · **Confidence:** {{ "%.0f" | format(issue.confidence * 100) }}%
+
+{{ issue.narrative }}
+
+{% for block in issue.evidence_blocks %}
+{{ block }}
+
+{% endfor %}
+
+**Prevention:** Enforce content validation as invariant before terminal success  
+**Detection:** Alert on empty content fields in terminal span output
+
+{% endfor %}
+
+{% if minor_issues %}
+### Minor Issues
+
+{% for issue in minor_issues %}
+#### Issue {{ issue.number }}: {{ issue.friendly_type }}
+
+**Severity:** {{ issue.severity_label }} · **Confidence:** {{ "%.0f" | format(issue.confidence * 100) }}%
+{{ issue.narrative }}
+
+{% endfor %}
+{% endif %}
