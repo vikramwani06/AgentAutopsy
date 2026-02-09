@@ -82,6 +82,7 @@ async def run_autopsy_endpoint(
             result=response.result,
             report=response.report,
             llm_explanation=response.llm_explanation,
+            enhanced_data=response.enhanced_data,
         )
     except ProviderError as exc:
         logger.warning("Provider error: %s", exc)

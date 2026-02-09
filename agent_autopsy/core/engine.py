@@ -26,7 +26,7 @@ from agent_autopsy.core.models import (
     DetectedFailure,
     Severity,
 )
-from agent_autopsy.core.report_generator import generate_report
+from agent_autopsy.core.report_generator import generate_report, _extract_tool_calls, _extract_planner_decision, _build_execution_tree
 from agent_autopsy.detectors.registry import run_all_detectors
 from agent_autopsy.explainers.base import Explainer
 from agent_autopsy.providers.registry import resolve_provider
@@ -105,8 +105,34 @@ async def run_autopsy(
 
     # 7. Generate human-readable report
     report = generate_report(result, trace)
+    
+    # 8. Extract enhanced data for visualization
+    enhanced_data = {
+        "tool_calls": _extract_tool_calls(trace),
+        "planner_decision": _extract_planner_decision(trace),
+        "execution_tree": _build_execution_tree(trace),
+        "trace": {
+            "spans": [
+                {
+                    "span_id": s.span_id,
+                    "name": s.name,
+                    "span_type": s.span_type,
+                    "parent_span_id": s.parent_span_id,
+                    "start_time": s.start_time.isoformat() if s.start_time else None,
+                    "end_time": s.end_time.isoformat() if s.end_time else None,
+                    "duration_ms": s.duration_ms,
+                    "input": s.input,
+                    "output": s.output,
+                    "error": s.error,
+                    "status_message": s.status_message,
+                    "level": s.level
+                }
+                for s in trace.spans
+            ]
+        }
+    }
 
-    # 8. Optional LLM explanation (never influences detection)
+    # 9. Optional LLM explanation (never influences detection)
     llm_explanation: Optional[str] = None
     if explainer and all_failures:
         try:
@@ -120,6 +146,7 @@ async def run_autopsy(
         result=result,
         report=report,
         llm_explanation=llm_explanation,
+        enhanced_data=enhanced_data,
     )
 
 

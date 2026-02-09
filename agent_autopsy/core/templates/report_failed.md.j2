@@ -13,6 +13,7 @@
     - NEW: execution_context, outcome_summary, timeline, state_evolution
     - NEW: decisions, tools_summary, retries, performance, classification
     - NEW: causal_sequence, metadata_summary, error_summary
+    - NEW: user_question, tool_calls, planner_decision, execution_tree
 -#}
 # Autopsy Report
 
@@ -131,3 +132,77 @@ The system allows empty LLM outputs to satisfy terminal success conditions.
 
 {% endfor %}
 {% endif %}
+
+---
+
+## User Question & Intent
+
+{% if user_question %}
+**Original Question:**
+> {{ user_question }}
+{% else %}
+**User Input:** Not available in trace
+{% endif %}
+
+---
+
+## Planner Decision & Strategy
+
+{% if planner_decision and planner_decision.objective %}
+**Planner Objective:**
+{{ planner_decision.objective }}
+
+{% if planner_decision.reasoning %}
+**Planner Reasoning:**
+{{ planner_decision.reasoning }}
+{% endif %}
+
+{% if planner_decision.required_facts %}
+**Required Facts to Find:**
+{% for fact in planner_decision.required_facts %}
+- {{ fact }}
+{% endfor %}
+{% endif %}
+
+{% if planner_decision.tools_to_use %}
+**Planned Tools:**
+{% for tool in planner_decision.tools_to_use %}
+- `{{ tool }}`
+{% endfor %}
+{% endif %}
+
+{% else %}
+No explicit planner decision found in trace.
+{% endif %}
+
+---
+
+## Tool Execution Details
+
+{% if tool_calls %}
+**Total Tool Calls:** {{ tool_calls|length }}
+
+| Tool Name | Status | Duration | Span | Timestamp |
+|---|---|---|---|---|
+{% for call in tool_calls %}
+| `{{ call.tool_name }}` | {{ call.status }} | {{ call.duration }} | {{ call.span_name }} | {{ call.timestamp[:19] if call.timestamp else 'N/A' }} |
+{% endfor %}
+
+{% if tool_calls %}
+### Tool Input Details
+
+{% for call in tool_calls %}
+{% if call.tool_input %}
+#### {{ call.tool_name }}
+```json
+{{ call.tool_input | tojson(indent=2) }}
+```
+{% endif %}
+{% endfor %}
+{% endif %}
+
+{% else %}
+No tool calls detected in trace.
+{% endif %}
+
+---

@@ -215,3 +215,7 @@ class AutopsyResponse(BaseModel):
         default=None,
         description="Optional LLM-generated narrative (never influences detection)",
     )
+    enhanced_data: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="Enhanced data for detailed visualization (tool calls, planner decisions, etc.)",
+    )

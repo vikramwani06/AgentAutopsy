@@ -26,6 +26,7 @@ from agent_autopsy.core.models import (
     AutopsyResult,
     AutopsyStatus,
     CanonicalTrace,
+    CanonicalSpan,
     DetectedFailure,
     FailureEvidence,
     Severity,
@@ -149,6 +150,11 @@ def _render_passed_report(result: AutopsyResult, trace: CanonicalTrace) -> str:
             "signal": "All checkpoints satisfied",
             "deviation": "None detected",
         },
+        # New detailed context
+        "user_question": _extract_user_input(trace),
+        "tool_calls": _extract_tool_calls(trace),
+        "planner_decision": _extract_planner_decision(trace),
+        "execution_tree": _build_execution_tree(trace),
     }
 
     template = _jinja_env.get_template("report_passed.md.j2")
@@ -222,6 +228,11 @@ def _render_failed_report(result: AutopsyResult, trace: CanonicalTrace) -> str:
         "user_input": _extract_user_input(trace),
         "plan": plan_info,
         "steps": [{"name": n, "duration": d, "status": s} for n, d, s in step_rows],
+        # New detailed context
+        "user_question": _extract_user_input(trace),
+        "tool_calls": _extract_tool_calls(trace),
+        "planner_decision": _extract_planner_decision(trace),
+        "execution_tree": _build_execution_tree(trace),
     }
 
     template = _jinja_env.get_template("report_failed.md.j2")
@@ -322,6 +333,279 @@ def _extract_output_summary(trace: CanonicalTrace) -> str:
             return "\n".join(lines)
 
     return ""
+
+
+def _extract_tool_calls(trace: CanonicalTrace) -> list[dict[str, Any]]:
+    """Extract all tool calls from the trace with detailed information.
+
+    Primary source: ``tool_results`` arrays embedded in chain span outputs.
+    Only child chain spans are used (the root chain aggregates all children
+    and would cause duplicates).  Falls back to generation-span tool_calls
+    and explicit tool-type spans for traces with different structures.
+    """
+    tool_calls: list[dict[str, Any]] = []
+
+    # Identify root span IDs so we can skip their aggregated tool_results
+    root_span_ids = {s.span_id for s in trace.root_spans}
+
+    # Track seen (tool_name, input) pairs to deduplicate.  Each child chain
+    # span accumulates ALL tool_results from earlier steps plus its own new
+    # ones, so we only keep the first occurrence of each unique call.
+    seen_keys: set[tuple[str, str]] = set()
+
+    # --- Primary: tool_results in child chain span outputs ----------------
+    for span in trace.spans:
+        if span.span_type != "chain":
+            continue
+        if span.span_id in root_span_ids:
+            continue  # skip root — it duplicates child data
+
+        output = span.output
+        if not isinstance(output, dict):
+            continue
+
+        results = output.get("tool_results", [])
+        if not isinstance(results, list):
+            continue
+
+        for tr in results:
+            if not isinstance(tr, dict):
+                continue
+            tool_name = tr.get("tool")
+            if not tool_name:
+                continue
+
+            dedup_key = (tool_name, str(tr.get("input", "")))
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            tool_output = str(tr.get("output", ""))
+            has_error = (
+                "error" in tool_output.lower()
+                or "not found" in tool_output.lower()
+                or "not available" in tool_output.lower()
+            )
+            tool_calls.append({
+                "tool_name": tool_name,
+                "input": tr.get("input", ""),
+                "output": tr.get("output", ""),
+                "parent_step": span.name,
+                "span_id": span.span_id[:12] + "…",
+                "timestamp": span.start_time.isoformat() if span.start_time else None,
+                "duration": _format_duration(span.duration_ms) if span.duration_ms else "—",
+                "status": "Error" if has_error else "Success",
+                # Preserve any analysis metadata attached to the tool result
+                "relevant_to_query": tr.get("relevant_to_query"),
+                "actual_relevance": tr.get("actual_relevance"),
+                "misinterpretation": tr.get("misinterpretation"),
+                "correct_interpretation": tr.get("correct_interpretation"),
+                "relevance": tr.get("relevance"),
+                "agent_belief": tr.get("agent_belief"),
+                "reality": tr.get("reality"),
+                "calculation": tr.get("calculation"),
+                "misapplication": tr.get("misapplication"),
+                "result": tr.get("result"),
+                "basis": tr.get("basis"),
+            })
+
+    if tool_calls:
+        return tool_calls
+
+    # --- Fallback: generation span tool_calls -----------------------------
+    for span in trace.spans:
+        if span.span_type != "generation" or not span.output:
+            continue
+        calls = _extract_tool_calls_from_generation(span, span.output)
+        for call in calls:
+            tool_calls.append({
+                "tool_name": call.get("tool", "Unknown"),
+                "input": call.get("input", {}),
+                "output": "",
+                "parent_step": span.name,
+                "span_id": span.span_id[:12] + "…",
+                "timestamp": span.start_time.isoformat() if span.start_time else None,
+                "duration": _format_duration(span.duration_ms) if span.duration_ms else "—",
+                "status": "Error" if span.has_error else "Success",
+            })
+
+    return tool_calls
+
+
+def _extract_tool_calls_from_generation(span: CanonicalSpan, output: Any) -> list[dict[str, Any]]:
+    """Extract tool calls from a generation span's output."""
+    tool_calls = []
+    
+    if isinstance(output, dict):
+        content = output.get("content", "")
+        tool_calls_info = output.get("tool_calls", [])
+        
+        # Handle tool_calls array if present
+        if tool_calls_info and isinstance(tool_calls_info, list):
+            for tc in tool_calls_info:
+                if isinstance(tc, dict):
+                    tool_calls.append({
+                        "tool": tc.get("function", {}).get("name", "Unknown"),
+                        "input": tc.get("function", {}).get("arguments", {})
+                    })
+        
+        # Handle content string
+        elif content:
+            try:
+                parsed = json.loads(content) if isinstance(content, str) else content
+                if isinstance(parsed, dict) and "tool" in parsed:
+                    tool_calls.append(parsed)
+                elif isinstance(parsed, list):
+                    for item in parsed:
+                        if isinstance(item, dict) and "tool" in item:
+                            tool_calls.append(item)
+            except (json.JSONDecodeError, TypeError):
+                pass
+    
+    return tool_calls
+
+
+def _extract_planner_decision(trace: CanonicalTrace) -> dict[str, Any]:
+    """Extract detailed planner decision information.
+
+    Searches for spans named ``planning`` or containing ``planner`` and
+    combines their output with data from the ``analysis`` span and model
+    information from generation spans.  The result is a self-contained
+    dict that the frontend can render directly without re-parsing spans.
+    """
+    root_span_ids = {s.span_id for s in trace.root_spans}
+
+    planning_output: dict[str, Any] = {}
+    planning_input: dict[str, Any] = {}
+    analysis_data: dict[str, Any] = {}
+    model_name = ""
+    query = ""
+
+    for span in trace.spans:
+        # --- planning span (exact name or substring match) ----------------
+        if span.name.lower() in ("planning",) or "planner" in span.name.lower():
+            if isinstance(span.output, dict):
+                planning_output = span.output
+            elif isinstance(span.output, str):
+                try:
+                    parsed = json.loads(span.output)
+                    if isinstance(parsed, dict):
+                        planning_output = parsed
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            if isinstance(span.input, dict):
+                planning_input = span.input
+
+        # --- analysis span ------------------------------------------------
+        if span.name == "analysis" and span.span_id not in root_span_ids:
+            if isinstance(span.output, dict):
+                analysis_data = span.output.get("analysis", span.output)
+
+        # --- model name from generation spans -----------------------------
+        if span.span_type == "generation" and not model_name:
+            model_name = span.model or span.name or ""
+
+    # Resolve the input query
+    query = planning_input.get("query", "")
+    if not query:
+        # Try from root span input
+        for span in trace.root_spans:
+            if isinstance(span.input, dict):
+                for key in ("query", "question", "input", "prompt", "message"):
+                    val = span.input.get(key)
+                    if isinstance(val, str) and val.strip():
+                        query = val.strip()
+                        break
+            elif isinstance(span.input, str):
+                query = span.input
+            if query:
+                break
+    if not query:
+        query = _extract_user_input(trace)
+
+    # Build plan from planning span output
+    plan = planning_output.get("plan", {})
+    if not isinstance(plan, dict):
+        plan = {}
+    decisions = planning_output.get("decisions", [])
+    if not isinstance(decisions, list):
+        decisions = []
+
+    # Build reasoning summary from decisions
+    reasoning_parts = []
+    for d in decisions:
+        if isinstance(d, dict):
+            reasoning_parts.append(
+                f"{d.get('decision', '')}: {d.get('reasoning', '')}"
+            )
+    reasoning_text = " → ".join(reasoning_parts) if reasoning_parts else ""
+
+    return {
+        "query": query,
+        "plan_name": plan.get("plan_name", ""),
+        "steps": plan.get("steps", []),
+        "decision_branches": plan.get("decision_branches", []),
+        "decisions": decisions,
+        "execution_path": planning_output.get("execution_path", []),
+        "status": planning_output.get("status", ""),
+        "analysis": analysis_data,
+        "model_name": model_name,
+        "tools_needed": analysis_data.get("tools_needed", []),
+        "category": analysis_data.get("category", ""),
+        "domain": analysis_data.get("domain", ""),
+        "key_requirements": analysis_data.get("key_requirements", []),
+        "confidence": analysis_data.get("confidence", 0),
+        "reasoning": reasoning_text,
+    }
+
+
+def _build_execution_tree(trace: CanonicalTrace) -> dict[str, Any]:
+    """Build a hierarchical tree of execution for visualization."""
+    # Create a mapping of span_id to span
+    span_map = {s.span_id: s for s in trace.spans}
+    
+    # Build the tree structure
+    tree = {
+        "name": trace.name or "Root",
+        "span_id": "root",
+        "type": "trace",
+        "duration": _format_duration(
+            (trace.end_time - trace.start_time).total_seconds() * 1000
+        ) if trace.start_time and trace.end_time else "—",
+        "status": "Error" if any(s.has_error for s in trace.spans) else "Success",
+        "children": []
+    }
+    
+    # Helper to recursively build children
+    def build_children(parent_id: str, parent_node: dict):
+        for span in trace.spans:
+            if span.parent_span_id == parent_id:
+                child_node = {
+                    "name": span.name,
+                    "span_id": span.span_id[:12] + "…",
+                    "type": span.span_type,
+                    "duration": _format_duration(span.duration_ms) if span.duration_ms else "—",
+                    "status": "Error" if span.has_error else "Success",
+                    "children": []
+                }
+                parent_node["children"].append(child_node)
+                # Recursively build children for this span
+                build_children(span.span_id, child_node)
+    
+    # Start with root spans
+    for root_span in trace.root_spans:
+        root_node = {
+            "name": root_span.name,
+            "span_id": root_span.span_id[:12] + "…",
+            "type": root_span.span_type,
+            "duration": _format_duration(root_span.duration_ms) if root_span.duration_ms else "—",
+            "status": "Error" if root_span.has_error else "Success",
+            "children": []
+        }
+        tree["children"].append(root_node)
+        build_children(root_span.span_id, root_node)
+    
+    return tree
 
 
 def _format_duration(ms: float | None) -> str:
